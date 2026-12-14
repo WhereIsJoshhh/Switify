@@ -206,11 +206,51 @@ library, and playlists; it does **not** grant native audio keys or change the
 account's playback eligibility. Reinstalling Switify, deleting its credentials,
 or repeating authentication cannot alter that Spotify-side decision either.
 
-At present, the only confirmed workaround is to use an older Spotify Premium
-account for which Spotify permits native audio-key playback. Account age is not
-a guarantee, but if an older Premium account works on the same console while a
-newer one does not, that isolates the problem to Spotify's account-side access
-rather than Switify or the Switch.
+Switify detects this refusal (audio key error `0x0001`) the first time local
+playback is attempted, remembers it for the signed-in account, stops asking
+Spotify for more keys, and explains the situation in Settings instead of
+failing every track. Browsing, search, and library actions keep working. Do
+not install the background overlay for local playback with such an account:
+the overlay uses the same native engine and is equally affected.
+
+For local playback on the Switch itself, the only confirmed workaround remains
+an older Spotify Premium account for which Spotify permits native audio-key
+playback. Account age is not a guarantee, but if an older Premium account works
+on the same console while a newer one does not, that isolates the problem to
+Spotify's account-side access rather than Switify or the Switch.
+
+### Soloist companion mode for newer accounts
+
+Newer accounts can still play through **Spotify Soloist**, Spotify's official
+headless Connect client for Linux, Apple Silicon Mac, and x86_64 Windows.
+There is no Soloist build for Nintendo Switch, so Soloist runs on a companion
+device on the same local network and **the audio plays on that device, not on
+the Switch**. Switify acts as the controller and browser.
+
+1. On the companion, generate your own Soloist API key in the
+   [Spotify for Developers dashboard](https://developer.spotify.com/dashboard)
+   (a Premium account is required to create the key). Keep the key private;
+   it is entered only on the companion, never in Switify.
+2. Download Soloist from Spotify's official
+   [Soloist documentation](https://developer.spotify.com/documentation/soloist).
+   Do not use redistributed copies. Soloist builds expire after 90 days, so
+   update the companion when a build stops working.
+3. Start Soloist with its WebSocket API bound to an address the Switch can
+   reach, for example `--ws 192.168.1.50:9090` using the companion's LAN
+   address, then select the Soloist device once in the Spotify app to pair it.
+4. In Switify, open **Settings → Soloist companion**, enter the companion
+   host and port, and use **Test Soloist connection**.
+
+When the signed-in account cannot play locally, playback then routes to the
+companion automatically, including play/pause, next/previous, seek, volume,
+shuffle, and repeat. **Use Soloist for playback** forces companion playback
+even for accounts that could play locally. Queuing after the selected track
+uses Soloist's documented track-queue command, so podcast episodes after the
+selected item are not queued in companion mode.
+
+Safety note: Soloist's WebSocket API has no password, client authentication,
+or encryption. Only enable it on a trusted home network, bind it to the
+companion's LAN address, and never forward that port from the internet.
 
 ## Known limitations
 
@@ -218,6 +258,10 @@ rather than Switify or the Switch.
 - Some Premium accounts can authenticate and browse but are denied the native
   audio keys needed for playback. Switify cannot bypass this; see
   [Premium account authenticates but cannot play](#premium-account-authenticates-but-cannot-play).
+  Such accounts can browse in Switify and play through a
+  [Soloist companion](#soloist-companion-mode-for-newer-accounts), where the
+  audio plays on the companion device. The background overlay remains
+  local-only and does not use the companion.
 - Consoles with insufficient free system resources may be unable to launch the
   overlay service. Memory Kit is an optional third-party, system-level
   workaround used at the user's own risk; see

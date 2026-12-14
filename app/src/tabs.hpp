@@ -167,6 +167,8 @@ class SettingsTab : public brls::Box {
 
   brls::Label* connection = nullptr;
   brls::Label* account = nullptr;
+  brls::Label* soloistEndpoint = nullptr;
+  brls::Label* soloistStatus = nullptr;
   brls::Label* volumeValue = nullptr;
   brls::Slider* volume = nullptr;
   brls::BooleanCell* equalizerEnabled = nullptr;

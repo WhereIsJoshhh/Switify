@@ -19,6 +19,9 @@
 #include <unordered_set>
 #include <vector>
 
+#include "playback_backend.hpp"
+#include "soloist_client.hpp"
+
 namespace cspot {
 class LoginBlob;
 class SpircHandler;
@@ -36,6 +39,25 @@ class SpotifyEngine {
  public:
   enum class State { NoConfig, WaitingForPhone, Connecting, Ready, Error };
   enum class RepeatMode { Off, All, One };
+
+  // Whether native (cspot) playback can work for the signed-in account.
+  // Spotify permanently refuses audio keys to newer accounts in clients
+  // like Switify; that is detected from the first refused key, persisted,
+  // and routed around via a Soloist companion instead of retried.
+  enum class LocalPlayback { Unknown, Compatible, Incompatible };
+
+  struct PlaybackCapability {
+    LocalPlayback local = LocalPlayback::Unknown;
+    swplayback::BackendKind activeBackend = swplayback::BackendKind::Local;
+    bool soloistConfigured = false;
+    bool soloistConnected = false;
+    bool soloistLoggedIn = false;
+    std::string soloistDeviceName;
+    std::string soloistStatus;
+    // Human-readable explanation for the UI; empty when local playback is
+    // expected to work.
+    std::string message;
+  };
 
   struct Track {
     std::string id;
@@ -197,6 +219,14 @@ class SpotifyEngine {
 
   State state() const;
   std::string statusText();
+  PlaybackCapability playbackCapability();
+  // Re-reads Soloist settings and (re)connects the companion client when
+  // playback should route there. Call after editing Soloist settings.
+  void refreshSoloistSettings();
+  // One-shot companion probe for Settings. Callback runs on a worker
+  // thread; hop to the render thread before touching UI.
+  void testSoloistConnection(
+      std::function<void(Result<std::string>)> cb);
   Profile profile();
   NowPlaying nowPlaying();
   PlaybackSession playbackSession();
@@ -255,6 +285,18 @@ class SpotifyEngine {
   void savePlaybackSession();
   bool restorePlaybackSession();
   void refreshTrackSavedState(const std::string& uri);
+  // Backend routing (see playback_backend.hpp for the decision rules).
+  swplayback::BackendKind selectedBackend();
+  bool soloistActive();
+  void onAudioKeyResult(bool success,
+                        const std::vector<uint8_t>& payload);
+  void onSoloistEvent(const swplayback::SoloistEvent& event);
+  void onSoloistStatus(bool connected, const std::string& detail);
+  void startSoloistIfNeeded();
+  // Sends play + queue + transport sync to Soloist for a track list the
+  // engine has already published as its active session.
+  void playTracksViaSoloist(const std::vector<Track>& tracks,
+                            size_t startIndex, uint32_t positionMs);
   bool waitForApiRateLimitWindow();
 
   std::string userToken(const std::string& scopes);
@@ -276,6 +318,21 @@ class SpotifyEngine {
   std::thread connectThread;
   std::atomic<bool> connectStop{false};
   std::atomic<bool> connectStateDirty{false};
+
+  // Soloist companion (standalone NRO only; the background service keeps
+  // its two-socket resource profile and never opens this connection).
+  SoloistClient soloistClient;
+  SoloistBackend soloistBackend{soloistClient};
+  std::atomic<LocalPlayback> localPlaybackState{LocalPlayback::Unknown};
+  std::atomic<swplayback::BackendKind> activeBackend{
+      swplayback::BackendKind::Local};
+  std::mutex soloistMutex;
+  bool soloistConnected = false;
+  bool soloistLoggedIn = false;
+  std::string soloistDeviceName;
+  std::string soloistStatus;
+  swplayback::SoloistEndpoint soloistEndpoint;
+  bool soloistClientStarted = false;
 
   std::thread engineThread;
   std::atomic<bool> running{false};

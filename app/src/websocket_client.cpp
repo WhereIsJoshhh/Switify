@@ -6,7 +6,15 @@
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/ssl.h>
 
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +27,68 @@ namespace {
 constexpr size_t READ_CHUNK = 4096;
 constexpr size_t MAX_HANDSHAKE_RESPONSE = 16 * 1024;
 constexpr uint32_t HANDSHAKE_TIMEOUT_MS = 10000;
+
+// Time-bounded plain TCP connect for the Soloist companion. Returns a
+// connected blocking socket fd, or -1 with `error` set.
+int connectPlainTcp(const std::string& host, uint16_t port,
+                    uint32_t timeoutMs, std::string& error) {
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo* addresses = nullptr;
+  const std::string service = std::to_string(port);
+  if (getaddrinfo(host.c_str(), service.c_str(), &hints, &addresses) != 0 ||
+      !addresses) {
+    error = "could not resolve " + host;
+    if (addresses) freeaddrinfo(addresses);
+    return -1;
+  }
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(timeoutMs);
+  int fd = -1;
+  for (addrinfo* address = addresses; address && fd < 0;
+       address = address->ai_next) {
+    const int candidate =
+        socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+    if (candidate < 0) continue;
+    const int flags = fcntl(candidate, F_GETFL, 0);
+    if (flags < 0 || fcntl(candidate, F_SETFL, flags | O_NONBLOCK) < 0) {
+      ::close(candidate);
+      continue;
+    }
+    bool connected = false;
+    if (::connect(candidate, address->ai_addr, address->ai_addrlen) == 0) {
+      connected = true;
+    } else if (errno == EINPROGRESS) {
+      const auto now = std::chrono::steady_clock::now();
+      const int waitMs =
+          now >= deadline
+              ? 0
+              : static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - now)
+                        .count());
+      pollfd pfd{};
+      pfd.fd = candidate;
+      pfd.events = POLLOUT;
+      if (poll(&pfd, 1, waitMs) > 0 && (pfd.revents & POLLOUT)) {
+        int socketError = 0;
+        socklen_t length = sizeof(socketError);
+        connected = getsockopt(candidate, SOL_SOCKET, SO_ERROR, &socketError,
+                               &length) == 0 &&
+                    socketError == 0;
+      }
+    }
+    if (connected && fcntl(candidate, F_SETFL, flags) == 0) {
+      fd = candidate;
+    } else {
+      ::close(candidate);
+    }
+  }
+  freeaddrinfo(addresses);
+  if (fd < 0) error = "could not connect to " + host + ":" + service;
+  return fd;
+}
 }  // namespace
 
 struct WebSocketClient::Tls {
@@ -52,13 +122,30 @@ WebSocketClient::~WebSocketClient() { close(); }
 bool WebSocketClient::connect(const std::string& host, uint16_t port,
                               const std::string& path, std::string& error,
                               int& httpStatus) {
+  return connectInternal(host, port, path, error, httpStatus, false,
+                         HANDSHAKE_TIMEOUT_MS);
+}
+
+bool WebSocketClient::connectPlain(const std::string& host, uint16_t port,
+                                   const std::string& path,
+                                   std::string& error, int& httpStatus,
+                                   uint32_t timeoutMs) {
+  return connectInternal(host, port, path, error, httpStatus, true,
+                         timeoutMs);
+}
+
+bool WebSocketClient::connectInternal(const std::string& host, uint16_t port,
+                                      const std::string& path,
+                                      std::string& error, int& httpStatus,
+                                      bool plain, uint32_t timeoutMs) {
   close();
   httpStatus = 0;
   inMessage = dropMessage = false;
   skipBytes = 0;
+  plainTransport = plain;
   tls = std::make_unique<Tls>();
 
-  const char* pers = "switify-dealer";
+  const char* pers = plain ? "switify-soloist" : "switify-dealer";
   int ret = mbedtls_ctr_drbg_seed(&tls->drbg, mbedtls_entropy_func,
                                   &tls->entropy,
                                   reinterpret_cast<const unsigned char*>(pers),
@@ -68,14 +155,25 @@ bool WebSocketClient::connect(const std::string& host, uint16_t port,
     tls.reset();
     return false;
   }
-  ret = mbedtls_net_connect(&tls->net, host.c_str(),
-                            std::to_string(port).c_str(),
-                            MBEDTLS_NET_PROTO_TCP);
-  if (ret != 0) {
-    error = "connect " + std::to_string(ret);
-    tls.reset();
-    return false;
+  if (plain) {
+    const int fd = connectPlainTcp(host, port, timeoutMs, error);
+    if (fd < 0) {
+      tls.reset();
+      return false;
+    }
+    tls->net.fd = fd;
+    open = true;
+  } else {
+    ret = mbedtls_net_connect(&tls->net, host.c_str(),
+                              std::to_string(port).c_str(),
+                              MBEDTLS_NET_PROTO_TCP);
+    if (ret != 0) {
+      error = "connect " + std::to_string(ret);
+      tls.reset();
+      return false;
+    }
   }
+  if (!plain) {
   ret = mbedtls_ssl_config_defaults(&tls->conf, MBEDTLS_SSL_IS_CLIENT,
                                     MBEDTLS_SSL_TRANSPORT_STREAM,
                                     MBEDTLS_SSL_PRESET_DEFAULT);
@@ -112,6 +210,7 @@ bool WebSocketClient::connect(const std::string& host, uint16_t port,
     }
   }
   open = true;
+  }
 
   unsigned char nonce[16];
   mbedtls_ctr_drbg_random(&tls->drbg, nonce, sizeof(nonce));
@@ -121,14 +220,19 @@ bool WebSocketClient::connect(const std::string& host, uint16_t port,
 
   const std::string request =
       "GET " + path + " HTTP/1.1\r\n"
-      "Host: " + host + "\r\n"
+      "Host: " + host +
+      (plain ? ":" + std::to_string(port) : std::string()) +
+      "\r\n"
       "Upgrade: websocket\r\n"
       "Connection: Upgrade\r\n"
       "Sec-WebSocket-Key: " +
       std::string(reinterpret_cast<char*>(key), keyLength) +
       "\r\n"
       "Sec-WebSocket-Version: 13\r\n"
-      "User-Agent: Spotify/127700358 Linux/0 (Switify)\r\n"
+      "User-Agent: " +
+      (plain ? std::string("Switify (Nintendo Switch homebrew)")
+             : std::string("Spotify/127700358 Linux/0 (Switify)")) +
+      "\r\n"
       "\r\n";
   if (!writeAll(reinterpret_cast<const uint8_t*>(request.data()),
                 request.size())) {
@@ -137,8 +241,9 @@ bool WebSocketClient::connect(const std::string& host, uint16_t port,
     return false;
   }
 
-  const auto deadline = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(HANDSHAKE_TIMEOUT_MS);
+  const auto deadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::milliseconds(plain ? timeoutMs : HANDSHAKE_TIMEOUT_MS);
   size_t headerEnd = std::string::npos;
   while (headerEnd == std::string::npos) {
     const auto now = std::chrono::steady_clock::now();
@@ -178,11 +283,12 @@ void WebSocketClient::close() {
   if (tls) {
     if (open) {
       sendFrame(0x8, nullptr, 0);
-      mbedtls_ssl_close_notify(&tls->ssl);
+      if (!plainTransport) mbedtls_ssl_close_notify(&tls->ssl);
     }
     tls.reset();
   }
   open = false;
+  plainTransport = false;
   rx.clear();
   rx.shrink_to_fit();
   partial.clear();
@@ -192,7 +298,18 @@ void WebSocketClient::close() {
 bool WebSocketClient::writeAll(const uint8_t* data, size_t size) {
   if (!tls) return false;
   while (size > 0) {
-    const int ret = mbedtls_ssl_write(&tls->ssl, data, size);
+    int ret;
+    if (plainTransport) {
+#ifdef MSG_NOSIGNAL
+      const ssize_t sent = ::send(tls->net.fd, data, size, MSG_NOSIGNAL);
+#else
+      const ssize_t sent = ::send(tls->net.fd, data, size, 0);
+#endif
+      if (sent < 0 && errno == EINTR) continue;
+      ret = static_cast<int>(sent);
+    } else {
+      ret = mbedtls_ssl_write(&tls->ssl, data, size);
+    }
     if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE)
       continue;
     if (ret <= 0) {
@@ -243,6 +360,38 @@ int WebSocketClient::fill(uint32_t timeoutMs) {
   // space instead; only call into mbedtls once bytes are actually pending.
   const auto deadline = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(timeoutMs);
+  if (plainTransport) {
+    for (;;) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) return 0;
+      const int waitMs = static_cast<int>(
+          std::min<int64_t>(200, std::chrono::duration_cast<
+                                     std::chrono::milliseconds>(deadline -
+                                                                now)
+                                     .count()));
+      pollfd pfd{};
+      pfd.fd = tls->net.fd;
+      pfd.events = POLLIN;
+      const int ready = poll(&pfd, 1, waitMs);
+      if (ready < 0 && errno == EINTR) continue;
+      if (ready < 0 || (pfd.revents & (POLLERR | POLLNVAL))) {
+        open = false;
+        return -1;
+      }
+      if (ready > 0 && (pfd.revents & (POLLIN | POLLHUP))) break;
+    }
+    uint8_t buffer[READ_CHUNK];
+    const ssize_t ret = ::recv(tls->net.fd, buffer, sizeof(buffer), 0);
+    if (ret > 0) {
+      rx.insert(rx.end(), buffer, buffer + ret);
+      return static_cast<int>(ret);
+    }
+    if (ret < 0 && (errno == EINTR || errno == EAGAIN ||
+                    errno == EWOULDBLOCK))
+      return 0;
+    open = false;
+    return -1;
+  }
   for (;;) {
     if (mbedtls_ssl_get_bytes_avail(&tls->ssl) > 0) break;
     const int ready =

@@ -245,24 +245,50 @@ void QueuedTrack::stepParseMetadata(Track* pbTrack, Episode* pbEpisode) {
 void QueuedTrack::stepLoadAudioFile(
     std::mutex& trackListMutex,
     std::shared_ptr<bell::WrappedSemaphore> updateSemaphore) {
+  // Spotify permanently refuses audio keys to newer accounts in clients
+  // like this one (error 0x0001). Once that is known, fail queued tracks
+  // locally instead of asking again for every preloaded entry.
+  if (ctx->config.audioKeyPermanentlyDenied.load()) {
+    state = State::FAILED;
+    loadedSemaphore->give();
+    updateSemaphore->give();
+    return;
+  }
+
   // Request audio key
   this->pendingAudioKeyRequest = ctx->session->requestAudioKey(
       trackId, fileId,
       [this, &trackListMutex, updateSemaphore](
           bool success, const std::vector<uint8_t>& audioKey) {
-        std::scoped_lock lock(trackListMutex);
+        const bool usableKey = success && audioKey.size() > 4;
+        {
+          std::scoped_lock lock(trackListMutex);
 
-        if (success) {
-          CSPOT_LOG(info, "Got audio key");
-          this->audioKey =
-              std::vector<uint8_t>(audioKey.begin() + 4, audioKey.end());
+          if (usableKey) {
+            CSPOT_LOG(info, "Got audio key");
+            this->audioKey =
+                std::vector<uint8_t>(audioKey.begin() + 4, audioKey.end());
 
-          state = State::CDN_REQUIRED;
-        } else {
-          CSPOT_LOG(error, "Failed to get audio key");
-          state = State::FAILED;
-          loadedSemaphore->give();
+            state = State::CDN_REQUIRED;
+          } else {
+            // Failure payload: sequence id + big-endian error code.
+            // 0x0001 is the permanent account refusal; an empty payload
+            // is a transport failure that never reached Spotify.
+            const int code = audioKey.size() >= 6
+                                 ? (static_cast<int>(audioKey[4]) << 8) |
+                                       audioKey[5]
+                                 : -1;
+            if (code == 0x0001)
+              ctx->config.audioKeyPermanentlyDenied.store(true);
+            CSPOT_LOG(error, "Failed to get audio key (code %d)", code);
+            state = State::FAILED;
+            loadedSemaphore->give();
+          }
         }
+        // Notify the host outside the track-list lock so it can update UI
+        // state and reroute playback without stalling the queue.
+        if (ctx->config.audioKeyResultHandler)
+          ctx->config.audioKeyResultHandler(usableKey, audioKey);
         updateSemaphore->give();
       });
 

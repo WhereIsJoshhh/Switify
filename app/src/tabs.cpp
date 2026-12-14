@@ -7,6 +7,7 @@
 
 #include "app_settings.hpp"
 #include "platform_controls.hpp"
+#include "playback_backend.hpp"
 #include "playback_shortcuts.hpp"
 #include "track_list_activity.hpp"
 #include "ui_helpers.hpp"
@@ -2078,6 +2079,119 @@ SettingsTab::SettingsTab()
   content->addView(remoteControl);
 #endif
 
+  auto* soloistHeader = new brls::Header();
+  soloistHeader->setTitle("Soloist companion");
+  soloistHeader->setMarginTop(16);
+  content->addView(soloistHeader);
+  content->addView(swui::makeStatePanel(
+      "For accounts that cannot play locally",
+      "Spotify refuses native audio keys to newer Premium accounts in "
+      "clients like Switify, so local playback and the background overlay "
+      "cannot work for them. Spotify Soloist is Spotify's official "
+      "headless player for a Linux, Mac, or Windows companion device; "
+      "Switify can control it over your local network and the audio plays "
+      "on that device, not on the Switch. The Soloist API key stays on "
+      "the companion and is never entered here."));
+  soloistEndpoint = swui::makeLabel("", 16, swui::textPrimary());
+  soloistEndpoint->setMarginTop(10);
+  content->addView(soloistEndpoint);
+  soloistStatus = swui::makeLabel("", 15, swui::textSecondary());
+  soloistStatus->setMarginTop(5);
+  content->addView(soloistStatus);
+
+  auto* soloistHostButton = swui::makeActionButton(
+      "Set companion host",
+      [this](brls::View*) {
+        brls::Application::getImeManager()->openForText(
+            [this](std::string text) {
+              std::string error;
+              if (!swplayback::validateSoloistHost(text, error)) {
+                brls::Application::notify(error);
+                return;
+              }
+              const auto current = swsettings::get();
+              swsettings::setSoloistEndpoint(text, current.soloistPort);
+              SpotifyEngine::instance().refreshSoloistSettings();
+              refresh();
+              brls::Application::notify("Soloist companion host saved");
+            },
+            "Soloist companion hostname or IP");
+        return true;
+      });
+  soloistHostButton->setMarginTop(10);
+  soloistHostButton->setWidth(250);
+  content->addView(soloistHostButton);
+
+  auto* soloistPortButton = swui::makeActionButton(
+      "Set companion port",
+      [this](brls::View*) {
+        brls::Application::getImeManager()->openForText(
+            [this](std::string text) {
+              uint16_t port = 0;
+              std::string error;
+              if (!swplayback::parseSoloistPort(text, port, error)) {
+                brls::Application::notify(error);
+                return;
+              }
+              const auto current = swsettings::get();
+              swsettings::setSoloistEndpoint(current.soloistHost, port);
+              SpotifyEngine::instance().refreshSoloistSettings();
+              refresh();
+              brls::Application::notify("Soloist companion port saved");
+            },
+            "Soloist WebSocket port (for example 9090)");
+        return true;
+      });
+  soloistPortButton->setMarginTop(8);
+  soloistPortButton->setWidth(250);
+  content->addView(soloistPortButton);
+
+  auto* soloistPreferred = new brls::BooleanCell();
+  soloistPreferred->init(
+      "Use Soloist for playback", settings.soloistPreferred,
+      [](bool enabled) {
+        swsettings::setSoloistPreferred(enabled);
+        SpotifyEngine::instance().refreshSoloistSettings();
+        brls::Application::notify(
+            enabled ? "Playback will use the Soloist companion"
+                    : "Soloist will only be used if local playback is "
+                      "unavailable for this account");
+      });
+  soloistPreferred->setMarginTop(10);
+  content->addView(soloistPreferred);
+
+  auto* soloistTestButton = swui::makeActionButton(
+      "Test Soloist connection",
+      [this](brls::View*) {
+        auto token = alive;
+        brls::Application::notify("Testing Soloist connection...");
+        SpotifyEngine::instance().testSoloistConnection(
+            [this, token](
+                SpotifyEngine::Result<std::string> result) mutable {
+              brls::sync([this, token, result = std::move(result)] {
+                if (!token->load()) return;
+                brls::Application::notify(result.ok() ? result.value
+                                                      : result.error);
+                refresh();
+              });
+            });
+        return true;
+      },
+      true);
+  soloistTestButton->setMarginTop(10);
+  soloistTestButton->setWidth(280);
+  content->addView(soloistTestButton);
+  auto* soloistHelp = swui::makeStatePanel(
+      "Companion setup and safety",
+      "On the companion, generate your own Soloist API key with a Premium "
+      "account, download Soloist from Spotify, pair it in the Spotify "
+      "app, and start it with --ws bound to the address and port above. "
+      "Soloist builds expire after 90 days. Its WebSocket API has no "
+      "password or encryption, so only enable it on a trusted home "
+      "network and never expose that port to the internet.");
+  soloistHelp->setMarginTop(8);
+  content->addView(soloistHelp);
+
   auto* audioHeader = new brls::Header();
   audioHeader->setTitle("Audio");
   audioHeader->setMarginTop(16);
@@ -2400,9 +2514,39 @@ void SettingsTab::refresh() {
   connection->setText(stateLabel(engine.state()) + "  |  " +
                       engine.statusText());
   const auto user = engine.profile();
-  account->setText(user.displayName.empty()
-                       ? "Spotify account details load after connection"
-                       : "Signed in as " + user.displayName);
+  const auto capability = engine.playbackCapability();
+  std::string accountText =
+      user.displayName.empty()
+          ? "Spotify account details load after connection"
+          : "Signed in as " + user.displayName;
+  if (!capability.message.empty()) accountText += "\n" + capability.message;
+  account->setText(accountText);
+  const auto settings = swsettings::get();
+  if (soloistEndpoint) {
+    soloistEndpoint->setText(
+        settings.soloistHost.empty()
+            ? "Companion: not configured"
+            : "Companion: " + settings.soloistHost + ":" +
+                  std::to_string(settings.soloistPort));
+  }
+  if (soloistStatus) {
+    std::string statusText;
+    if (capability.soloistConnected && capability.soloistLoggedIn) {
+      statusText = "Soloist connected and logged in" +
+                   (capability.soloistDeviceName.empty()
+                        ? std::string()
+                        : " as " + capability.soloistDeviceName) +
+                   ". Audio plays on the companion.";
+    } else if (!capability.soloistStatus.empty()) {
+      statusText = capability.soloistStatus;
+    } else if (capability.soloistConfigured) {
+      statusText =
+          "Soloist will connect when playback routes to the companion.";
+    } else {
+      statusText = "No Soloist companion configured.";
+    }
+    soloistStatus->setText(statusText);
+  }
   const auto snapshot = engine.nowPlaying();
   volumeValue->setText(
       "Output volume " +

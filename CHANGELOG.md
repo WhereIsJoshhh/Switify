@@ -3,6 +3,22 @@
 All notable Switify changes are documented here. Standalone NRO and overlay
 versions are tracked independently because they are separate applications.
 
+## Unreleased
+
+- Detect Spotify's permanent native audio-key refusal (`0x0001`, reported for
+  newer Premium accounts) on the first local play attempt, remember it for
+  the signed-in account, stop requesting further keys, and explain it in
+  Settings instead of failing every track. Browsing keeps working.
+- Added a Spotify Soloist companion backend for the standalone NRO: when
+  local playback is unavailable for the account (or the user prefers it),
+  playback routes over the local network to Soloist running on a
+  Linux/Mac/Windows companion, where the audio plays. Includes host/port
+  settings, a connection test, and transport/queue control through
+  Soloist's documented WebSocket API. The Soloist API key is never entered
+  or stored on the Switch. The background overlay remains local-only.
+- Added host tests for audio-key classification, backend selection, Soloist
+  endpoint validation, and the Soloist command/event schema.
+
 ## Standalone 0.8.0 and overlay 0.6.0 — 2026-11-27
 
 - Added an opt-in Spotify remote control setting for the background player.

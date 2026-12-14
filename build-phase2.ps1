@@ -69,6 +69,27 @@ if ($LASTEXITCODE -ne 0) { throw "Host test build failed with exit code $LASTEXI
 & (Join-Path $hostBuildWindows "service-core-tests.exe")
 if ($LASTEXITCODE -ne 0) { throw "Host tests failed with exit code $LASTEXITCODE" }
 
+Write-Host "Running host-side playback backend tests..."
+$repoRoot = Convert-ToMsysPath $PSScriptRoot
+$backendCompilerArgs = @(
+    "-std=c++20",
+    "-O2",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-I$repoRoot/app/src",
+    "-I$repoRoot/vendor/cspot/bell/external/nlohmann_json/include",
+    "$repoRoot/app/src/playback_backend.cpp",
+    "$phase2/tests/playback_backend_tests.cpp",
+    "-o",
+    "$hostBuild/playback-backend-tests.exe"
+)
+& $gxx @backendCompilerArgs
+if ($LASTEXITCODE -ne 0) { throw "Playback backend test build failed with exit code $LASTEXITCODE" }
+
+& (Join-Path $hostBuildWindows "playback-backend-tests.exe")
+if ($LASTEXITCODE -ne 0) { throw "Playback backend tests failed with exit code $LASTEXITCODE" }
+
 Write-Host "Building Switify background-service ExeFS..."
 & $make "-C" $phase2 "-j$Jobs" "dist"
 if ($LASTEXITCODE -ne 0) { throw "Phase 2 Switch build failed with exit code $LASTEXITCODE" }

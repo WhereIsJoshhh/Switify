@@ -1,8 +1,10 @@
 #pragma once
 
 #include <stdint.h>
+#include <atomic>
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include "Crypto.h"
 #include "LoginBlob.h"
@@ -30,6 +32,18 @@ struct Context {
     // Host-provided first-party token source. This keeps cspot independent of
     // any one HTTP/TLS implementation while allowing current Login5 auth.
     std::function<std::string()> accessTokenProvider;
+    // Switify extension: notified with every audio-key result so the host
+    // can classify Spotify's permanent refusal for newer accounts (error
+    // code 0x0001) instead of silently failing tracks. Payload is the raw
+    // response body (sequence id + key, or sequence id + error code); an
+    // empty payload means the request could not be sent. The handler runs
+    // on a cspot worker thread and must not call back into cspot.
+    std::function<void(bool success, const std::vector<uint8_t>& payload)>
+        audioKeyResultHandler;
+    // Set when Spotify permanently refuses audio keys for this account.
+    // TrackQueue checks it before requesting more keys so preloading a
+    // queue does not turn into a refusal-per-track retry loop.
+    std::atomic_bool audioKeyPermanentlyDenied{false};
     std::vector<uint8_t> authData;
     int volume;
 

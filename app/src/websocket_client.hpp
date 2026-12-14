@@ -4,6 +4,11 @@
 // to talk to Spotify's dealer. devkitPro's libcurl (7.69) predates curl's
 // WebSocket support, so this keeps a single TLS connection with bounded
 // buffers instead of pulling in another networking stack.
+//
+// A plain (ws://) mode exists for the Spotify Soloist companion on the
+// local network: Soloist's documented WebSocket API has no TLS or client
+// authentication, so plain mode must only ever target a trusted LAN host
+// the user configured explicitly. Never use it for internet endpoints.
 
 #include <cstdint>
 #include <memory>
@@ -28,6 +33,14 @@ class WebSocketClient {
   bool connect(const std::string& host, uint16_t port, const std::string& path,
                std::string& error, int& httpStatus);
 
+  // Plain ws:// variant for a user-configured Soloist companion on the
+  // local network (see the security note above). Same handshake and frame
+  // handling, without TLS. The TCP connect is time-bounded so an
+  // unreachable companion cannot hang the caller.
+  bool connectPlain(const std::string& host, uint16_t port,
+                    const std::string& path, std::string& error,
+                    int& httpStatus, uint32_t timeoutMs = 5000);
+
   // Waits up to timeoutMs for one complete text/binary message. Control
   // frames (ping/pong) are handled internally.
   ReadResult read(std::string& message, uint32_t timeoutMs);
@@ -49,7 +62,12 @@ class WebSocketClient {
   // complete data message.
   bool parse(std::string& message, bool& closed, bool& failed);
 
+  bool connectInternal(const std::string& host, uint16_t port,
+                       const std::string& path, std::string& error,
+                       int& httpStatus, bool plain, uint32_t timeoutMs);
+
   std::unique_ptr<Tls> tls;
+  bool plainTransport = false;
   bool open = false;
   size_t maxMessage;
   size_t dropped = 0;

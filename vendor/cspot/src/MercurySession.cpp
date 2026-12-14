@@ -195,7 +195,12 @@ void MercurySession::handlePacket() {
       {
         std::lock_guard<std::mutex> lock(requestStateMutex);
         const auto found = audioKeyCallbacks.find(seqId);
-        if (found != audioKeyCallbacks.end()) callback = found->second;
+        if (found != audioKeyCallbacks.end()) {
+          callback = found->second;
+          // One response per request: do not retain callbacks (and the
+          // tracks they capture) for the life of the session.
+          audioKeyCallbacks.erase(found);
+        }
       }
       if (callback) {
         const bool success = static_cast<RequestType>(packet.command) ==
@@ -438,7 +443,9 @@ uint32_t MercurySession::requestAudioKey(const std::vector<uint8_t>& trackId,
       audioKeyCallbacks.erase(requestSequence);
     }
     CSPOT_LOG(error, "Audio key request send failed: %s", error.what());
-    if (audioCallback) audioCallback(false, buffer);
+    // Empty payload marks a transport failure. Passing the request buffer
+    // here would let hosts misread file/track id bytes as a refusal code.
+    if (audioCallback) audioCallback(false, {});
   }
   return requestSequence;
 }

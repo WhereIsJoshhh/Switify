@@ -35,6 +35,11 @@ std::atomic_bool gEqualizerEnabled{false};
 std::atomic<float> gBassDb{0.0f};
 std::atomic<float> gMidDb{0.0f};
 std::atomic<float> gTrebleDb{0.0f};
+std::mutex gSoloistHostMutex;
+std::string gSoloistHost;
+std::atomic<uint16_t> gSoloistPort{9090};
+std::atomic_bool gSoloistPreferred{false};
+std::atomic_bool gLocalPlaybackIncompatible{false};
 std::mutex gSaveMutex;
 
 float clampDb(float value) { return std::clamp(value, -12.0f, 12.0f); }
@@ -48,7 +53,7 @@ void save() {
 #endif
   const auto snapshot = get();
   nlohmann::json json = {
-      {"version", 4},
+      {"version", 5},
       {"playback_shortcuts", snapshot.playbackShortcuts},
       {"output_volume", snapshot.outputVolume},
       {"audio_quality", snapshot.highQuality ? "high" : "normal"},
@@ -60,6 +65,10 @@ void save() {
       {"bass_db", snapshot.bassDb},
       {"mid_db", snapshot.midDb},
       {"treble_db", snapshot.trebleDb},
+      {"soloist_host", snapshot.soloistHost},
+      {"soloist_port", snapshot.soloistPort},
+      {"soloist_preferred", snapshot.soloistPreferred},
+      {"local_playback_incompatible", snapshot.localPlaybackIncompatible},
   };
   std::ofstream file(kSettingsFile, std::ios::trunc);
   if (file.good()) file << json.dump(2);
@@ -94,6 +103,16 @@ void load() {
     gBassDb = clampDb(json.value("bass_db", 0.0f));
     gMidDb = clampDb(json.value("mid_db", 0.0f));
     gTrebleDb = clampDb(json.value("treble_db", 0.0f));
+    {
+      std::lock_guard<std::mutex> lock(gSoloistHostMutex);
+      gSoloistHost = json.value("soloist_host", std::string());
+    }
+    const int soloistPort = json.value("soloist_port", 9090);
+    gSoloistPort = static_cast<uint16_t>(
+        soloistPort >= 1 && soloistPort <= 65535 ? soloistPort : 9090);
+    gSoloistPreferred = json.value("soloist_preferred", false);
+    gLocalPlaybackIncompatible =
+        json.value("local_playback_incompatible", false);
   } catch (const std::exception& error) {
     nxlog::pushf("Ignoring invalid settings file: %s", error.what());
   }
@@ -112,6 +131,13 @@ Snapshot get() {
   snapshot.bassDb = gBassDb.load();
   snapshot.midDb = gMidDb.load();
   snapshot.trebleDb = gTrebleDb.load();
+  {
+    std::lock_guard<std::mutex> lock(gSoloistHostMutex);
+    snapshot.soloistHost = gSoloistHost;
+  }
+  snapshot.soloistPort = gSoloistPort.load();
+  snapshot.soloistPreferred = gSoloistPreferred.load();
+  snapshot.localPlaybackIncompatible = gLocalPlaybackIncompatible.load();
   return snapshot;
 }
 
@@ -174,6 +200,25 @@ void setEqualizer(bool enabled, float bassDb, float midDb, float trebleDb) {
   gMidDb = clampDb(midDb);
   gTrebleDb = clampDb(trebleDb);
   save();
+}
+
+void setSoloistEndpoint(const std::string& host, uint16_t port) {
+  {
+    std::lock_guard<std::mutex> lock(gSoloistHostMutex);
+    gSoloistHost = host;
+  }
+  gSoloistPort = port == 0 ? 9090 : port;
+  save();
+}
+
+void setSoloistPreferred(bool preferred) {
+  gSoloistPreferred = preferred;
+  save();
+}
+
+void setLocalPlaybackIncompatible(bool incompatible) {
+  if (gLocalPlaybackIncompatible.exchange(incompatible) != incompatible)
+    save();
 }
 
 }  // namespace swsettings

@@ -1147,6 +1147,325 @@ SpotifyEngine::Profile SpotifyEngine::profile() {
   return profileData;
 }
 
+// ---- Playback backend routing ---------------------------------------------
+//
+// Decision (documented in playback_backend.hpp): local cspot playback is
+// the default; a Soloist companion takes over only when Spotify has
+// permanently refused audio keys for this account or the user explicitly
+// prefers Soloist, and an endpoint is configured. Without a companion an
+// incompatible account degrades to browse/remote-only instead of failing
+// every track. The background service never opens the Soloist connection:
+// it owns only two BSD sessions and its resource profile is hardware-tuned,
+// so overlay playback remains local-only and Settings warns incompatible
+// accounts not to rely on it.
+
+swplayback::BackendKind SpotifyEngine::selectedBackend() {
+  const auto settings = swsettings::get();
+#ifdef SWITIFY_BACKGROUND_SERVICE
+  // The background service never opens the Soloist connection (socket and
+  // memory budget), so it must not select a backend it cannot drive.
+  (void)settings;
+  const bool configured = false;
+  const bool preferred = false;
+#else
+  const bool configured =
+      !settings.soloistHost.empty() && settings.soloistPort != 0;
+  const bool preferred = settings.soloistPreferred;
+#endif
+  return swplayback::selectBackend(
+      localPlaybackState.load() == LocalPlayback::Incompatible, configured,
+      preferred);
+}
+
+bool SpotifyEngine::soloistActive() {
+  return activeBackend.load() == swplayback::BackendKind::Soloist;
+}
+
+SpotifyEngine::PlaybackCapability SpotifyEngine::playbackCapability() {
+  PlaybackCapability capability;
+  capability.local = localPlaybackState.load();
+  capability.activeBackend = activeBackend.load();
+  const auto settings = swsettings::get();
+  capability.soloistConfigured =
+      !settings.soloistHost.empty() && settings.soloistPort != 0;
+  {
+    std::lock_guard<std::mutex> lock(soloistMutex);
+    capability.soloistConnected = soloistConnected;
+    capability.soloistLoggedIn = soloistLoggedIn;
+    capability.soloistDeviceName = soloistDeviceName;
+    capability.soloistStatus = soloistStatus;
+  }
+  if (capability.local == LocalPlayback::Incompatible)
+    capability.message =
+        swplayback::incompatibleAccountMessage(capability.soloistConfigured);
+  return capability;
+}
+
+void SpotifyEngine::startSoloistIfNeeded() {
+#ifdef SWITIFY_BACKGROUND_SERVICE
+  return;
+#else
+  if (!running.load()) return;
+  const auto settings = swsettings::get();
+  swplayback::SoloistEndpoint endpoint{settings.soloistHost,
+                                       settings.soloistPort};
+  const bool wanted = selectedBackend() == swplayback::BackendKind::Soloist;
+  bool restart = false;
+  bool stop = false;
+  {
+    std::lock_guard<std::mutex> lock(soloistMutex);
+    if (wanted && (!soloistClientStarted ||
+                   soloistEndpoint.host != endpoint.host ||
+                   soloistEndpoint.port != endpoint.port)) {
+      soloistEndpoint = endpoint;
+      soloistClientStarted = true;
+      restart = true;
+    } else if (!wanted && soloistClientStarted) {
+      soloistClientStarted = false;
+      soloistConnected = false;
+      soloistLoggedIn = false;
+      stop = true;
+    }
+  }
+  if (restart) {
+    nxlog::pushf("Starting Soloist companion client for %s:%u",
+                 endpoint.host.c_str(),
+                 static_cast<unsigned>(endpoint.port));
+    soloistClient.start(
+        endpoint,
+        [this](const swplayback::SoloistEvent& event) {
+          onSoloistEvent(event);
+        },
+        [this](bool connected, const std::string& detail) {
+          onSoloistStatus(connected, detail);
+        });
+  } else if (stop) {
+    soloistClient.stop();
+  }
+  activeBackend = selectedBackend();
+#endif
+}
+
+void SpotifyEngine::refreshSoloistSettings() {
+  startSoloistIfNeeded();
+  notifyUpdate();
+}
+
+void SpotifyEngine::testSoloistConnection(
+    std::function<void(Result<std::string>)> cb) {
+  const auto settings = swsettings::get();
+  const swplayback::SoloistEndpoint endpoint{settings.soloistHost,
+                                             settings.soloistPort};
+  auto probe = [endpoint, cb = std::move(cb)] {
+    Result<std::string> result;
+    std::string detail;
+    if (::testSoloistConnection(endpoint, 6000, detail)) {
+      result.value = detail;
+    } else {
+      result.error = detail;
+    }
+    cb(std::move(result));
+  };
+  if (running.load()) {
+    launchWorker(std::move(probe));
+  } else {
+    // Settings can be opened before the engine thread starts; the probe
+    // must still answer instead of being dropped by launchWorker.
+    std::thread(std::move(probe)).detach();
+  }
+}
+
+void SpotifyEngine::onSoloistStatus(bool connected,
+                                    const std::string& detail) {
+  {
+    std::lock_guard<std::mutex> lock(soloistMutex);
+    soloistConnected = connected;
+    if (!connected) soloistLoggedIn = false;
+    soloistStatus = detail;
+  }
+  nxlog::pushf("Soloist status: %s", detail.c_str());
+  notifyUpdate();
+}
+
+void SpotifyEngine::onSoloistEvent(const swplayback::SoloistEvent& event) {
+  bool changed = false;
+  {
+    std::lock_guard<std::mutex> lock(soloistMutex);
+    if (event.loggedInKnown && soloistLoggedIn != event.loggedIn) {
+      soloistLoggedIn = event.loggedIn;
+      changed = true;
+    }
+    if (!event.deviceName.empty() &&
+        soloistDeviceName != event.deviceName) {
+      soloistDeviceName = event.deviceName;
+      changed = true;
+    }
+  }
+  if (!soloistActive()) {
+    if (changed) notifyUpdate();
+    return;
+  }
+
+  // Mirror companion playback into the same snapshot the UI already
+  // renders. Position uses Soloist's documented anchor + speed model.
+  {
+    std::lock_guard<std::mutex> lock(dataMutex);
+    if (!event.trackUri.empty()) {
+      nowPlayingData.uri = event.trackUri;
+      const std::string prefix = "spotify:track:";
+      const std::string episodePrefix = "spotify:episode:";
+      if (event.trackUri.rfind(prefix, 0) == 0)
+        nowPlayingData.id = event.trackUri.substr(prefix.size());
+      else if (event.trackUri.rfind(episodePrefix, 0) == 0)
+        nowPlayingData.id = event.trackUri.substr(episodePrefix.size());
+      nowPlayingData.hasTrack = true;
+      restoredSessionPendingStart = false;
+      for (size_t index = 0; index < activeQueue.size(); ++index) {
+        if (activeQueue[index].uri == event.trackUri) {
+          activeQueueIndex = index;
+          activeQueueHasCurrent = true;
+          break;
+        }
+      }
+      for (size_t index = 0; index < activePlaylist.size(); ++index) {
+        if (activePlaylist[index].uri == event.trackUri) {
+          activePlaylistIndex = index;
+          activePlaylistHasCurrent = true;
+          break;
+        }
+      }
+    }
+    if (!event.trackName.empty()) nowPlayingData.name = event.trackName;
+    if (!event.artistName.empty()) nowPlayingData.artist = event.artistName;
+    if (!event.albumName.empty()) nowPlayingData.album = event.albumName;
+    if (!event.imageUrl.empty()) nowPlayingData.imageUrl = event.imageUrl;
+    if (event.durationMs > 0) nowPlayingData.durationMs = event.durationMs;
+    if (event.positionKnown) {
+      positionBaseMs = event.positionMs;
+      positionMeasuredAt = std::chrono::steady_clock::now();
+    }
+    if (event.volumePercent >= 0)
+      nowPlayingData.volume = event.volumePercent / 100.0f;
+    if (event.shuffleKnown) nowPlayingData.shuffle = event.shuffle;
+    if (event.repeat == "track")
+      nowPlayingData.repeatMode = RepeatMode::One;
+    else if (event.repeat == "context")
+      nowPlayingData.repeatMode = RepeatMode::All;
+    else if (event.repeat == "off")
+      nowPlayingData.repeatMode = RepeatMode::Off;
+  }
+  if (event.status == "playing" || event.status == "buffering")
+    pausedState = false;
+  else if (event.status == "paused" || event.status == "idle")
+    pausedState = true;
+  if (event.type == "error" && !event.errorMessage.empty()) {
+    std::lock_guard<std::mutex> lock(soloistMutex);
+    soloistStatus = "Soloist error: " + event.errorMessage;
+  }
+  notifyUpdate();
+}
+
+void SpotifyEngine::onAudioKeyResult(
+    bool success, const std::vector<uint8_t>& payload) {
+  const auto outcome = swplayback::classifyAudioKeyResult(success, payload);
+  switch (outcome) {
+    case swplayback::AudioKeyOutcome::Success:
+      if (localPlaybackState.exchange(LocalPlayback::Compatible) ==
+          LocalPlayback::Incompatible)
+        swsettings::setLocalPlaybackIncompatible(false);
+      return;
+    case swplayback::AudioKeyOutcome::AccountIncompatible: {
+      const bool firstDetection =
+          localPlaybackState.exchange(LocalPlayback::Incompatible) !=
+          LocalPlayback::Incompatible;
+      swsettings::setLocalPlaybackIncompatible(true);
+      if (handler) handler->setPause(true);
+      pausedState = true;
+      const auto settings = swsettings::get();
+      const bool configured =
+          !settings.soloistHost.empty() && settings.soloistPort != 0;
+      {
+        std::lock_guard<std::mutex> lock(dataMutex);
+        status = swplayback::incompatibleAccountMessage(configured);
+      }
+      nxlog::push(
+          "Spotify refused the native audio key (0x0001): this account "
+          "cannot play locally; routing to Soloist/browse-only");
+      startSoloistIfNeeded();
+      notifyUpdate();
+      // First detection mid-play: hand the already-selected session to
+      // Soloist once instead of leaving the user on a dead track.
+      if (firstDetection &&
+          selectedBackend() == swplayback::BackendKind::Soloist) {
+        std::vector<Track> tracks;
+        size_t index = 0;
+        uint32_t positionMs = 0;
+        {
+          std::lock_guard<std::mutex> lock(dataMutex);
+          tracks = activeQueue;
+          index = activeQueueIndex;
+          positionMs = computedPositionLocked();
+        }
+        if (!tracks.empty() && index < tracks.size())
+          playTracksViaSoloist(tracks, index, positionMs);
+      }
+      return;
+    }
+    case swplayback::AudioKeyOutcome::TransientFailure:
+      nxlog::push("Audio key request did not reach Spotify; will retry");
+      return;
+    case swplayback::AudioKeyOutcome::UnknownFailure:
+      nxlog::pushf("Spotify refused the audio key with code %d",
+                   swplayback::audioKeyFailureCode(payload));
+      {
+        std::lock_guard<std::mutex> lock(dataMutex);
+        status =
+            "Spotify refused playback for this track. Try again; if every "
+            "track fails, this account may not support local playback.";
+      }
+      pausedState = true;
+      notifyUpdate();
+      return;
+  }
+}
+
+void SpotifyEngine::playTracksViaSoloist(const std::vector<Track>& tracks,
+                                         size_t startIndex,
+                                         uint32_t positionMs) {
+  startSoloistIfNeeded();
+  activeBackend = swplayback::BackendKind::Soloist;
+  const Track& selected = tracks[startIndex];
+  soloistBackend.playUri(selected.uri);
+  // Soloist's documented queue command accepts track URIs only, so
+  // episodes after the selected item cannot be queued this way; they are
+  // skipped and the limitation is logged rather than invented around.
+  size_t queued = 0;
+  for (size_t index = startIndex + 1;
+       index < tracks.size() && queued < 100; ++index) {
+    if (tracks[index].uri.rfind("spotify:track:", 0) != 0) continue;
+    soloistClient.sendCommand(
+        swplayback::soloistAddToQueueCommand(tracks[index].uri));
+    ++queued;
+  }
+  bool shuffle = false;
+  RepeatMode repeat = RepeatMode::Off;
+  float volume = 0.8f;
+  {
+    std::lock_guard<std::mutex> lock(dataMutex);
+    shuffle = nowPlayingData.shuffle;
+    repeat = nowPlayingData.repeatMode;
+    volume = nowPlayingData.volume;
+  }
+  soloistBackend.setShuffle(shuffle);
+  soloistBackend.setRepeat(repeat == RepeatMode::One   ? "track"
+                           : repeat == RepeatMode::All ? "context"
+                                                       : "off");
+  soloistBackend.setVolumePercent(static_cast<int>(volume * 100.0f));
+  if (positionMs > 0) soloistBackend.seekToMs(positionMs);
+  nxlog::pushf("Soloist play: %s (+%u queued tracks)",
+               selected.uri.c_str(), static_cast<unsigned>(queued));
+}
+
 uint32_t SpotifyEngine::computedPositionLocked() const {
   uint64_t position = positionBaseMs;
   if (!pausedState && nowPlayingData.hasTrack &&
@@ -1399,7 +1718,8 @@ std::vector<SpotifyEngine::Track> SpotifyEngine::currentQueue() {
 }
 
 void SpotifyEngine::playPause() {
-  if (currentState != State::Ready || !handler) return;
+  if (currentState != State::Ready) return;
+  if (!handler && !soloistActive()) return;
   std::vector<Track> restoredTracks;
   std::string restoredSource;
   size_t restoredIndex = 0;
@@ -1423,14 +1743,29 @@ void SpotifyEngine::playPause() {
     return;
   }
   const bool pause = !pausedState;
+  if (soloistActive()) {
+    if (pause)
+      soloistBackend.pause();
+    else
+      soloistBackend.resume();
+  } else if (selectedBackend() == swplayback::BackendKind::BrowseOnly) {
+    {
+      std::lock_guard<std::mutex> lock(dataMutex);
+      status = swplayback::incompatibleAccountMessage(false);
+    }
+    notifyUpdate();
+    return;
+  } else if (handler) {
+    handler->setPause(pause);
+  }
   pausedState = pause;
-  handler->setPause(pause);
   notifyUpdate();
   savePlaybackSession();
 }
 
 void SpotifyEngine::next() {
-  if (currentState != State::Ready || !handler) return;
+  if (currentState != State::Ready) return;
+  if (!handler && !soloistActive()) return;
   std::vector<Track> restoredTracks;
   std::string restoredSource;
   size_t restoredIndex = 0;
@@ -1445,12 +1780,15 @@ void SpotifyEngine::next() {
   }
   if (!restoredTracks.empty())
     playTracks(std::move(restoredTracks), restoredIndex, restoredSource);
-  else
+  else if (soloistActive())
+    soloistBackend.next();
+  else if (handler)
     handler->nextSong();
 }
 
 void SpotifyEngine::previous() {
-  if (currentState != State::Ready || !handler) return;
+  if (currentState != State::Ready) return;
+  if (!handler && !soloistActive()) return;
   std::vector<Track> restoredTracks;
   std::string restoredSource;
   size_t restoredIndex = 0;
@@ -1464,12 +1802,15 @@ void SpotifyEngine::previous() {
   }
   if (!restoredTracks.empty())
     playTracks(std::move(restoredTracks), restoredIndex, restoredSource);
-  else
+  else if (soloistActive())
+    soloistBackend.previous();
+  else if (handler)
     handler->previousSong();
 }
 
 void SpotifyEngine::seekToMs(uint32_t positionMs) {
-  if (currentState != State::Ready || !handler) return;
+  if (currentState != State::Ready) return;
+  if (!handler && !soloistActive()) return;
   bool pendingStart = false;
   {
     std::lock_guard<std::mutex> lock(dataMutex);
@@ -1479,7 +1820,9 @@ void SpotifyEngine::seekToMs(uint32_t positionMs) {
     positionMeasuredAt = std::chrono::steady_clock::now();
     pendingStart = restoredSessionPendingStart;
   }
-  if (!pendingStart) {
+  if (!pendingStart && soloistActive()) {
+    soloistBackend.seekToMs(positionMs);
+  } else if (!pendingStart && handler) {
     handler->getTrackPlayer()->seekMs(positionMs);
     handler->updatePositionMs(positionMs);
   }
@@ -1502,7 +1845,9 @@ void SpotifyEngine::setVolume(float value) {
 #ifdef __SWITCH__
   if (switchAudioSink) switchAudioSink->setVolume(value);
 #endif
-  if (advertise && currentState == State::Ready && handler)
+  if (soloistActive())
+    soloistBackend.setVolumePercent(static_cast<int>(value * 100.0f));
+  else if (advertise && currentState == State::Ready && handler)
     handler->setRemoteVolume(static_cast<int>(value * 65535.0f));
   notifyUpdate();
 }
@@ -1528,7 +1873,8 @@ void SpotifyEngine::toggleShuffle() {
     nowPlayingData.shuffle = !nowPlayingData.shuffle;
     enabled = nowPlayingData.shuffle;
 
-    if (!restoredSessionPendingStart && handler && activeQueueHasCurrent &&
+    if (!soloistActive() && !restoredSessionPendingStart && handler &&
+        activeQueueHasCurrent &&
         activeQueueIndex < activeQueue.size() && !activePlaylist.empty()) {
       const Track current = activeQueue[activeQueueIndex];
       std::vector<Track> replacement;
@@ -1577,6 +1923,7 @@ void SpotifyEngine::toggleShuffle() {
       }
     }
   }
+  if (soloistActive()) soloistBackend.setShuffle(enabled);
   nxlog::pushf("Shuffle %s%s", enabled ? "enabled" : "disabled",
                reordered ? "; active queue reordered" : "");
   notifyUpdate();
@@ -1599,7 +1946,12 @@ void SpotifyEngine::cycleRepeatMode() {
     }
     mode = nowPlayingData.repeatMode;
   }
-  if (handler) handler->setLocalRepeatMode(localRepeatMode(mode));
+  if (soloistActive())
+    soloistBackend.setRepeat(mode == RepeatMode::One   ? "track"
+                             : mode == RepeatMode::All ? "context"
+                                                       : "off");
+  else if (handler)
+    handler->setLocalRepeatMode(localRepeatMode(mode));
   nxlog::pushf("Repeat mode: %s", mode == RepeatMode::One
                                         ? "one"
                                         : (mode == RepeatMode::All ? "all"
@@ -1612,7 +1964,12 @@ void SpotifyEngine::setRepeatMode(RepeatMode mode) {
     std::lock_guard<std::mutex> lock(dataMutex);
     nowPlayingData.repeatMode = mode;
   }
-  if (handler) handler->setLocalRepeatMode(localRepeatMode(mode));
+  if (soloistActive())
+    soloistBackend.setRepeat(mode == RepeatMode::One   ? "track"
+                             : mode == RepeatMode::All ? "context"
+                                                       : "off");
+  else if (handler)
+    handler->setLocalRepeatMode(localRepeatMode(mode));
   nxlog::pushf("Repeat mode: %s", mode == RepeatMode::One
                                         ? "one"
                                         : (mode == RepeatMode::All ? "all"
@@ -1666,6 +2023,8 @@ bool SpotifyEngine::forgetCredentials() {
     restoredSessionPendingStart = false;
     nowPlayingData = {};
   }
+  localPlaybackState = LocalPlayback::Unknown;
+  swsettings::setLocalPlaybackIncompatible(false);
   return (removed == 0 || !std::ifstream(CREDENTIALS_FILE).good()) &&
          marker.good();
 }
@@ -3433,7 +3792,9 @@ void SpotifyEngine::refreshTrackSavedState(const std::string& uri) {
 void SpotifyEngine::playTracks(std::vector<Track> tracks, size_t startIndex,
                                const std::string& sourceName,
                                uint32_t positionMs) {
-  if (currentState != State::Ready || !handler || tracks.empty()) return;
+  if (currentState != State::Ready || tracks.empty()) return;
+  if (!handler && selectedBackend() == swplayback::BackendKind::Local)
+    return;
   if (startIndex >= tracks.size()) startIndex = 0;
 
   // Keep Switify's metadata queue exactly aligned with the URI vector handed
@@ -3523,10 +3884,30 @@ void SpotifyEngine::playTracks(std::vector<Track> tracks, size_t startIndex,
     positionBaseMs = std::min(positionMs, selected.durationMs);
     positionMeasuredAt = std::chrono::steady_clock::now();
   }
+  const auto backend = selectedBackend();
+  activeBackend = backend;
+  if (backend == swplayback::BackendKind::BrowseOnly) {
+    // Incompatible account without a Soloist companion: keep the selected
+    // session visible and paused, explain why, and never ask Spotify for
+    // another audio key. Browsing and library actions keep working.
+    pausedState = true;
+    {
+      std::lock_guard<std::mutex> lock(dataMutex);
+      status = swplayback::incompatibleAccountMessage(false);
+    }
+    notifyUpdate();
+    refreshTrackSavedState(tracks[startIndex].uri);
+    savePlaybackSession();
+    return;
+  }
   pausedState = false;
   notifyUpdate();
   refreshTrackSavedState(tracks[startIndex].uri);
   savePlaybackSession();
+  if (backend == swplayback::BackendKind::Soloist) {
+    playTracksViaSoloist(tracks, startIndex, positionMs);
+    return;
+  }
   nxlog::pushf("Local play: %d tracks from %d at %u ms",
                static_cast<int>(uris.size()), static_cast<int>(startIndex),
                positionMs);
@@ -3552,7 +3933,8 @@ void SpotifyEngine::playPlaylistTrack(size_t index) {
 }
 
 void SpotifyEngine::playQueueTrack(size_t upcomingIndex) {
-  if (currentState != State::Ready || !handler) return;
+  if (currentState != State::Ready) return;
+  if (!handler && !soloistActive()) return;
 
   std::vector<std::string> uris;
   size_t targetIndex = 0;
@@ -3602,6 +3984,16 @@ void SpotifyEngine::playQueueTrack(size_t upcomingIndex) {
   notifyUpdate();
   refreshTrackSavedState(selectedUri);
 
+  if (soloistActive()) {
+    std::vector<Track> queue;
+    {
+      std::lock_guard<std::mutex> lock(dataMutex);
+      queue = activeQueue;
+    }
+    if (targetIndex < queue.size())
+      playTracksViaSoloist(queue, targetIndex, 0);
+    return;
+  }
   launchWorker([this, uris = std::move(uris), targetIndex] {
     try {
       handler->playLocalTrackList(uris, targetIndex);
@@ -3619,6 +4011,9 @@ void SpotifyEngine::setInteractiveAuthentication(bool enabled) {
 
 void SpotifyEngine::start() {
   if (running) return;
+  if (swsettings::get().localPlaybackIncompatible)
+    localPlaybackState = LocalPlayback::Incompatible;
+  activeBackend = selectedBackend();
   running = true;
   engineThread = std::thread([this] { run(); });
 }
@@ -3711,6 +4106,12 @@ void SpotifyEngine::run() {
     }
     ctx->config.accessTokenProvider =
         [this]() { return userToken("streaming"); };
+    ctx->config.audioKeyResultHandler =
+        [this](bool success, const std::vector<uint8_t>& payload) {
+          onAudioKeyResult(success, payload);
+        };
+    if (localPlaybackState.load() == LocalPlayback::Incompatible)
+      ctx->config.audioKeyPermanentlyDenied.store(true);
     {
       std::ofstream file(CREDENTIALS_FILE);
       file << ctx->getCredentialsJson();
@@ -3853,8 +4254,17 @@ void SpotifyEngine::run() {
       notifyUpdate();
     });
 
-    setState(State::Ready, "Connected");
+    if (localPlaybackState.load() == LocalPlayback::Incompatible) {
+      const auto settings = swsettings::get();
+      setState(State::Ready,
+               swplayback::incompatibleAccountMessage(
+                   !settings.soloistHost.empty() &&
+                   settings.soloistPort != 0));
+    } else {
+      setState(State::Ready, "Connected");
+    }
     restorePlaybackSession();
+    startSoloistIfNeeded();
     startConnectDealer();
     while (running) {
       try {
@@ -3920,6 +4330,13 @@ void SpotifyEngine::shutdown() {
   // the browse workers and the session it depends on.
   nxlog::push("Spotify shutdown: stopping Connect dealer");
   stopConnectDealer();
+  soloistClient.stop();
+  {
+    std::lock_guard<std::mutex> lock(soloistMutex);
+    soloistClientStarted = false;
+    soloistConnected = false;
+    soloistLoggedIn = false;
+  }
 
   // Browse workers can use ctx/session to acquire tokens. Cancel their libcurl
   // transfers through running=false and join them before disconnecting those
